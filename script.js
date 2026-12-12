@@ -245,8 +245,8 @@ const news = [
   "Литвин на кондициях могнул свою бабушку",
   "Бабу чай уволили: что будет дальше?",
   "Если хочешь увидеть здесь свой ник и сообщение, отправь любую сумму на Donation Alerts",
-  "В Мурино прошёл конкурс на самый громкий ремикс",
-  "По меллстрою сняли хентай, через день его создатель скончался от старости в возрасте 20 лет"
+  "По меллстрою сняли хентай, через день его создатель скончался от старости в возрасте 20 лет,
+  "В Мурино прошёл конкурс на самый громкий ремикс"
 ];
 
 function shuffleArray(arr) {
@@ -280,6 +280,7 @@ const FADE_TIME = 1500;
 const FADE_STEPS = 30;
 const FADE_INTERVAL = FADE_TIME / FADE_STEPS;
 const JINGLE_FADE_TIME = 300; // вход перехода — короткий, чтобы не съедать его начало
+const PRELOAD_LEAD = 25;      // за сколько секунд до конца текущего элемента грузить следующий
 
 let fadeTimer = null;
 
@@ -366,7 +367,12 @@ function startPlayback(player, trackIndex, startAt, attempt = 0) {
 
   const state = { trackIndex, attempt, t0: performance.now(), startAt };
   player._state = state;
-  player.src = sourceFor(trackIndex, attempt);
+
+  // Если этот элемент уже подгружен заранее (см. preloadNext) — src не трогаем:
+  // метаданные и начало файла уже в буфере, старт будет мгновенным.
+  const preloaded = attempt === 0 && player._preloaded === trackIndex && !player.error && player.readyState >= 1;
+  player._preloaded = -1;
+  if (!preloaded) player.src = sourceFor(trackIndex, attempt);
 
   const seekAndPlay = () => {
     if (!isPlaying || player._state !== state) return;
@@ -398,8 +404,14 @@ function startPlayback(player, trackIndex, startAt, attempt = 0) {
   };
   player._onErr = () => onPlaybackFail(player, state, player.error);
 
-  player.addEventListener('loadedmetadata', player._onMeta);
   player.addEventListener('error', player._onErr);
+  if (preloaded) {
+    // loadedmetadata уже случился раньше — второго не будет, стартуем сами.
+    // setTimeout, чтобы tuneIn успел выставить isPlaying.
+    setTimeout(seekAndPlay, 0);
+  } else {
+    player.addEventListener('loadedmetadata', player._onMeta);
+  }
 }
 
 function onPlaybackFail(player, state, err) {
@@ -766,6 +778,7 @@ let serverOffset = 0;
 let pendingPlay = false;
 let trackTimer = null;
 let syncTimer = null;
+let preloadTimer = null;
 
 const offsetReady = new Promise((resolve) => {
   onValue(serverOffsetRef, (snap) => {
@@ -857,6 +870,7 @@ function getCurrentTrack() {
 
 function stopTimers() {
   clearTimeout(trackTimer);
+  clearTimeout(preloadTimer);
   clearInterval(syncTimer);
   trackTimer = null;
   syncTimer = null;
@@ -866,6 +880,38 @@ function scheduleNextTrack(index, position) {
   clearTimeout(trackTimer);
   const remaining = Math.max(0, slotDurations[index] - position);
   trackTimer = setTimeout(onTrackEnd, remaining * 1000 + 50);
+
+  clearTimeout(preloadTimer);
+  preloadTimer = setTimeout(preloadNext, Math.max(0, remaining - PRELOAD_LEAD) * 1000);
+}
+
+// Подгружаем следующий элемент эфира в свободный плеер, пока играет текущий.
+function preloadNext() {
+  if (!isPlaying || !playlistStartedAt) return;
+
+  const cur = getCurrentTrack();
+  if (!cur || cur.index !== currentTrackIndex) return; // идёт пересинхронизация — tuneIn сам всё сделает
+
+  // свободный плеер ещё доигрывает затухание — попробуем чуть позже
+  if (fadeTimer) {
+    clearTimeout(preloadTimer);
+    preloadTimer = setTimeout(preloadNext, 400);
+    return;
+  }
+
+  const remaining = slotDurations[cur.index] - cur.position;
+  const next = locateAt(playlistStartedAt, serverNow() + (remaining + 0.3) * 1000);
+  if (!next || next.index === cur.index) return;
+
+  const p = idlePlayer;
+  if (p._preloaded === next.index) return;
+
+  detachPlayerHandlers(p);
+  p._state = null;
+  p.volume = 0;
+  p.preload = 'auto';
+  p.src = sourceFor(next.index, 0);
+  p._preloaded = next.index;
 }
 
 function onTrackEnd() {
