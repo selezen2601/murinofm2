@@ -133,7 +133,27 @@ const RAW_PLAYLIST = [
   "https://cdn.dbimg.app/jEmyTyqA.mp3"
 ];
 
-const playlist = RAW_PLAYLIST.map(u => PROXY + encodeURIComponent(u));
+const SONG_COUNT = RAW_PLAYLIST.length;
+
+// ПЕРЕХОДЫ (джинглы) — играют между треками. Файлы лежат в репозитории, в папке perehody/
+// (отдаются напрямую с Vercel, через прокси не идут). dur — длительность в секундах,
+// из ffprobe, до сотых: от неё зависит синхронизация эфира у всех слушателей.
+// Новые переходы добавляй В КОНЕЦ списка.
+const TRANSITIONS = [
+  { src: 'perehody/perehod1.mp3', dur: 4.02 },
+  { src: 'perehody/perehod3.mp3', dur: 6.79 },
+  { src: 'perehody/perehod4.mp3', dur: 3.58 },
+  { src: 'perehody/perehod5.mp3', dur: 6.35 },
+  { src: 'perehody/perehod6.mp3', dur: 3.29 }
+];
+
+// Единая нумерация «слотов»: 0..SONG_COUNT-1 — песни, дальше — переходы.
+const playlist = [
+  ...RAW_PLAYLIST.map(u => PROXY + encodeURIComponent(u)),
+  ...TRANSITIONS.map(t => t.src)
+];
+
+function isJingle(i) { return i >= SONG_COUNT; }
 
 const trackDurations = [
   18, 15, 20, 29, 26, 86, 31, 19, 31, 46,
@@ -150,6 +170,13 @@ if (trackDurations.length !== RAW_PLAYLIST.length) {
   console.warn(`В плейлисте ${RAW_PLAYLIST.length} треков, а длительностей ${trackDurations.length}.`);
   if (trackDurations.length > RAW_PLAYLIST.length) trackDurations.length = RAW_PLAYLIST.length;
 }
+
+// Длительности всех слотов: песни (trackDurations не трогаем) + переходы.
+// Если для новой песни забыли длительность — временно 180 с, чтобы эфир не ломался.
+const slotDurations = [
+  ...Array.from({ length: SONG_COUNT }, (_, i) => trackDurations[i] || 180),
+  ...TRANSITIONS.map(t => t.dur)
+];
 
 // ============================================
 // ГИФКИ
@@ -251,6 +278,7 @@ let currentVolume = 0.8;
 const FADE_TIME = 1500;
 const FADE_STEPS = 30;
 const FADE_INTERVAL = FADE_TIME / FADE_STEPS;
+const JINGLE_FADE_TIME = 300; // вход перехода — короткий, чтобы не съедать его начало
 
 let fadeTimer = null;
 
@@ -320,7 +348,9 @@ const MAX_LOAD_ATTEMPTS = 4;
 const durationWarned = new Set();
 
 function sourceFor(trackIndex, attempt) {
-  return attempt > 0 ? playlist[trackIndex] + '&_r=' + attempt : playlist[trackIndex];
+  const url = playlist[trackIndex];
+  if (attempt <= 0) return url;
+  return url + (url.includes('?') ? '&' : '?') + '_r=' + attempt;
 }
 
 function detachPlayerHandlers(player) {
@@ -341,9 +371,10 @@ function startPlayback(player, trackIndex, startAt, attempt = 0) {
     if (!isPlaying || player._state !== state) return;
 
     const real = player.duration;
-    if (Number.isFinite(real) && Math.abs(real - trackDurations[trackIndex]) > 3 && !durationWarned.has(trackIndex)) {
+    const tol = isJingle(trackIndex) ? 0.7 : 3;
+    if (Number.isFinite(real) && Math.abs(real - slotDurations[trackIndex]) > tol && !durationWarned.has(trackIndex)) {
       durationWarned.add(trackIndex);
-      console.warn(`Трек ${trackIndex + 1}: файл ${real.toFixed(1)} с, в trackDurations ${trackDurations[trackIndex]} с`);
+      console.warn(`${isJingle(trackIndex) ? 'Переход ' + (trackIndex - SONG_COUNT + 1) : 'Трек ' + (trackIndex + 1)}: файл ${real.toFixed(2)} с, в таблице ${slotDurations[trackIndex]} с`);
     }
 
     const want = startAt + (performance.now() - state.t0) / 1000;
@@ -384,7 +415,7 @@ function onPlaybackFail(player, state, err) {
 
   const next = state.attempt + 1;
   if (next >= MAX_LOAD_ATTEMPTS) {
-    nowPlaying.textContent = 'трек ' + (state.trackIndex + 1) + ' не загрузился';
+    nowPlaying.textContent = (isJingle(state.trackIndex) ? 'переход' : 'трек ' + (state.trackIndex + 1)) + ' не загрузился';
     return;
   }
 
@@ -407,15 +438,16 @@ function crossfadeTo(newSrc, targetVolume, startAt = 0, trackIndex = currentTrac
 
   let step = 0;
   const fadeOutStart = fadeOutPlayer.volume;
+  const fadeSteps = Math.max(1, Math.round((isJingle(trackIndex) ? JINGLE_FADE_TIME : FADE_TIME) / FADE_INTERVAL));
 
   fadeTimer = setInterval(() => {
     step++;
-    const progress = step / FADE_STEPS;
+    const progress = step / fadeSteps;
 
     fadeOutPlayer.volume = Math.max(0, fadeOutStart * (1 - progress));
     fadeInPlayer.volume = Math.min(targetVolume, targetVolume * progress);
 
-    if (step >= FADE_STEPS) {
+    if (step >= fadeSteps) {
       clearInterval(fadeTimer);
       fadeTimer = null;
       detachPlayerHandlers(fadeOutPlayer);
@@ -745,19 +777,81 @@ function serverNow() {
   return Date.now() + serverOffset;
 }
 
+// ---- РАСПИСАНИЕ ЭФИРА: случайный порядок песен + переходы между ними ----
+// Порядок не хранится в Firebase: он выводится из SHUFFLE_SEED и номера круга,
+// поэтому у всех слушателей одинаковый. Круг = все песни по разу в случайном порядке,
+// после каждой песни — переход. Хочешь перетасовать эфир заново — поменяй SHUFFLE_SEED.
+const SHUFFLE_SEED = 676;
+const JINGLE_CHANCE = 1; // 1 = переход после каждой песни; 0.5 = после каждой второй в среднем
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const lapCache = [];
+let lapPrevSong = -1;
+let lapPrevJingle = -1;
+
+function buildNextLap() {
+  const rnd = mulberry32(SHUFFLE_SEED + lapCache.length * 7919);
+
+  const order = [];
+  for (let i = 0; i < SONG_COUNT; i++) order.push(i);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  // одна и та же песня не должна идти дважды подряд на стыке кругов
+  if (order.length > 1 && order[0] === lapPrevSong) [order[0], order[1]] = [order[1], order[0]];
+
+  const items = [];
+  let t = 0;
+  for (const song of order) {
+    items.push({ index: song, start: t, dur: slotDurations[song] });
+    t += slotDurations[song];
+    lapPrevSong = song;
+
+    const roll = rnd();
+    const pick = rnd();
+    if (TRANSITIONS.length && roll < JINGLE_CHANCE) {
+      let k = Math.floor(pick * TRANSITIONS.length);
+      if (TRANSITIONS.length > 1 && SONG_COUNT + k === lapPrevJingle) k = (k + 1) % TRANSITIONS.length;
+      const idx = SONG_COUNT + k;
+      items.push({ index: idx, start: t, dur: slotDurations[idx] });
+      t += slotDurations[idx];
+      lapPrevJingle = idx;
+    }
+  }
+  lapCache.push({ items, length: t });
+}
+
+// Что играет в эфире, если плейлист стартовал в startedAt, а сейчас nowMs (серверное время).
+function locateAt(startedAt, nowMs) {
+  let t = Math.max(0, (nowMs - startedAt) / 1000);
+
+  for (let lap = 0; lap < 100000; lap++) {
+    while (lapCache.length <= lap) buildNextLap();
+    const L = lapCache[lap];
+    if (!(L.length > 0)) return null;
+
+    if (t < L.length) {
+      for (const it of L.items) {
+        if (t < it.start + it.dur) return { index: it.index, position: t - it.start, lap };
+      }
+    }
+    t -= L.length;
+  }
+  return null;
+}
+
 function getCurrentTrack() {
   if (!playlistStartedAt) return null;
-
-  const total = trackDurations.reduce((sum, d) => sum + d, 0);
-  const elapsed = Math.max(0, (serverNow() - playlistStartedAt) / 1000);
-  const lap = Math.floor(elapsed / total);
-  let t = elapsed % total;
-
-  for (let i = 0; i < trackDurations.length; i++) {
-    if (t < trackDurations[i]) return { index: i, position: t, lap };
-    t -= trackDurations[i];
-  }
-  return { index: 0, position: 0, lap };
+  return locateAt(playlistStartedAt, serverNow());
 }
 
 function stopTimers() {
@@ -769,7 +863,7 @@ function stopTimers() {
 
 function scheduleNextTrack(index, position) {
   clearTimeout(trackTimer);
-  const remaining = Math.max(0, trackDurations[index] - position);
+  const remaining = Math.max(0, slotDurations[index] - position);
   trackTimer = setTimeout(onTrackEnd, remaining * 1000 + 50);
 }
 
@@ -802,7 +896,7 @@ function tuneIn() {
   crossfadeTo(currentTrackUrl, currentVolume, position, index);
   isPlaying = true;
   updatePlayIcon(true);
-  nowPlaying.textContent = 'трек ' + (index + 1);
+  nowPlaying.textContent = isJingle(index) ? 'переход' : 'трек ' + (index + 1);
 
   startVisualizer();
   scheduleNextTrack(index, position);
@@ -834,7 +928,7 @@ function onPlayerEnded(player) {
     if (!player._state) return;
     if (player === activePlayer && isPlaying) {
       const cur = getCurrentTrack();
-      if (cur && cur.index === currentTrackIndex && trackDurations[cur.index] - cur.position > 3) {
+      if (cur && cur.index === currentTrackIndex && slotDurations[cur.index] - cur.position > 3) {
         console.warn(`Трек ${cur.index + 1} закончился раньше.`);
       }
       onTrackEnd();
@@ -1237,7 +1331,7 @@ let lastSkipVoteData = {};
 
 function currentVoteKey() {
   const cur = getCurrentTrack();
-  return cur ? `t${cur.index}_${cur.lap}` : null;
+  return cur && !isJingle(cur.index) ? `t${cur.index}_${cur.lap}` : null;
 }
 
 skipBtn.addEventListener('click', () => {
@@ -1290,6 +1384,8 @@ function updateVoteUI() {
     skipVoteBtn.disabled = false;
     skipVoteBtn.querySelector('.vote-text').textContent = 'Голосовать';
   }
+
+  if (!key) skipVoteBtn.disabled = true; // идёт переход — пропускать нечего
 }
 
 skipVoteBtn.addEventListener('click', () => {
@@ -1338,17 +1434,10 @@ function forceSkipTrack(votedIndex) {
     .then(() => runTransaction(playlistStartedAtRef, (current) => {
       if (!current) return current;
 
-      const total = trackDurations.reduce((sum, d) => sum + d, 0);
-      const elapsed = Math.max(0, (serverNow() - current) / 1000);
-      let t = elapsed % total;
-      let idx = 0;
-      for (; idx < trackDurations.length; idx++) {
-        if (t < trackDurations[idx]) break;
-        t -= trackDurations[idx];
-      }
-      if (idx !== votedIndex) return current;
+      const loc = locateAt(current, serverNow());
+      if (!loc || loc.index !== votedIndex) return current;
 
-      const remaining = trackDurations[idx] - t;
+      const remaining = slotDurations[loc.index] - loc.position;
       return current - Math.round((remaining + 0.05) * 1000);
     }))
     .catch((e) => console.warn('Не удалось пропустить трек:', e));
@@ -1363,7 +1452,7 @@ let lastReactionsData = {};
 
 function currentReactionKey() {
   const cur = getCurrentTrack();
-  return cur ? `t${cur.index}` : null;
+  return cur && !isJingle(cur.index) ? `t${cur.index}` : null;
 }
 
 function updateReactionsUI() {
@@ -1777,7 +1866,7 @@ window.measureRealDurations = async () => {
   console.log(JSON.stringify(real));
 
   const bad = real
-    .map((r, i) => ({ track: i + 1, real: r, table: trackDurations[i] }))
+    .map((r, i) => ({ track: i + 1, real: r, table: slotDurations[i] }))
     .filter(x => x.real === null || Math.abs(x.real - x.table) > 3);
   console.table(bad);
 
